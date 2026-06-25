@@ -1,0 +1,1112 @@
+#!/usr/bin/env bash
+# ────────────────────────────────────────────────────────────────────────────
+# jump-menu — Interactive menu system for jumpstarting / provisioning systems
+# ────────────────────────────────────────────────────────────────────────────
+#
+# USAGE:
+#   ./jump-menu [-d|--debug] [-u|--url URL] [-f|--file PATH] [-h|--help]
+#
+# OPTIONS:
+#   -d, --debug      Enable debug output (printed to stderr)
+#   -u, --url URL    Menu configuration URL (INI format)
+#   -f, --file PATH  Menu configuration file (local INI file)
+#   -h, --help       Show this help message and exit
+#
+# If no URL or file is given on the command line, the script checks
+# /proc/cmdline for a menu-url= parameter. If that is also absent,
+# the user is prompted via whiptail.
+#
+# The --url and --file options are mutually exclusive.
+# Use --debug to troubleshoot MAC auto-select and other issues;
+# debug messages are printed to stderr.
+#
+# CONFIGURATION FORMAT (INI):
+#
+#   [menu]                       # Mandatory — defines the menu title
+#   title = Main Menu
+#
+#   [item-name]                  # One section per menu item
+#   title = Display Label        # Mandatory
+#   type = script|submenu|internal  # Mandatory
+#   url = https://...             # For script / submenu types
+#   arguments = --flag value      # Optional, script type only
+#   mac = aa:bb:cc:dd:ee:ff,...   # Optional, auto-select on MAC match (script)
+#   action = back|reload          # Mandatory for internal type
+#
+# See examples/ for working configuration files.
+#
+# ────────────────────────────────────────────────────────────────────────────
+set -u
+
+# ── Global Variables ──────────────────────────────────────────────────────
+readonly SCRIPT_NAME="jump-menu"
+DEBUG=false
+MENU_URL=""
+MENU_FILE=""
+ACTIVE_IFACE=""
+ACTIVE_IP=""
+ACTIVE_MAC=""
+TMPDIR=""
+# Last download error message (set by download_to_file on failure)
+DOWNLOAD_ERROR=""
+
+# ── INI Parser Data Structures ────────────────────────────────────────────
+# Menu title from [menu] section
+MENU_TITLE=""
+# Ordered list of section names (preserves config file ordering)
+declare -a SECTION_ORDER=()
+# Associative arrays keyed by section name
+declare -A SECTION_TITLE=()
+declare -A SECTION_TYPE=()
+declare -A SECTION_URL=()
+declare -A SECTION_ARGS=()
+declare -A SECTION_MAC=()
+declare -A SECTION_ACTION=()
+# Variable definitions for %var% expansion in config values
+# Keyed by variable name (e.g. "starturl", "startbaseurl")
+declare -A CONFIG_VARS=()
+# Stack of menu sources for submenu navigation (most recent push at end)
+# Each entry is tagged: "file:PATH" or "url:URL"
+declare -a SOURCE_STACK=()
+
+# ── Cleanup ───────────────────────────────────────────────────────────────
+# Remove temporary directory on exit
+cleanup() {
+   if [[ -n "${TMPDIR:-}" && -d "${TMPDIR}" ]]; then
+      rm -rf "${TMPDIR}"
+   fi
+}
+
+# ── Utility Functions ─────────────────────────────────────────────────────
+
+# Print a debug message to stderr if debug mode is enabled.
+debug_log() {
+   if ${DEBUG}; then
+      printf '%s: [DEBUG] %s\n' "${SCRIPT_NAME}" "$*" >&2
+   fi
+}
+
+# Show an error message using whiptail; fall back to stderr if whiptail unavailable
+show_error() {
+   local message="${1}"
+   if command -v whiptail >/dev/null 2>&1; then
+      whiptail --title "Error" --msgbox "${message}" 12 72
+   else
+      printf '%s: %s\n' "${SCRIPT_NAME}" "${message}" >&2
+   fi
+}
+
+# Show an info message using whiptail; fall back to stdout if whiptail unavailable
+show_info() {
+   local title="${1}"
+   local message="${2}"
+   if command -v whiptail >/dev/null 2>&1; then
+      whiptail --title "${title}" --msgbox "${message}" 12 72
+   else
+      printf '%s: %s\n' "${title}" "${message}"
+   fi
+}
+
+# Normalize a MAC address for comparison:
+# lowercase, strip leading zeros per octet.
+# e.g. "0A:0B:00:01:23:45" → "a:b:0:1:23:45"
+normalize_mac() {
+   local mac="${1,,}"  # lowercase
+   local -a parts
+   local result="" octet
+
+   IFS=':' read -ra parts <<< "${mac}"
+   for octet in "${parts[@]}"; do
+      # Convert hex octet to integer and back to hex (strips leading zeros)
+      printf -v octet '%x' "$((16#${octet}))"
+      if [[ -n "${result}" ]]; then
+         result+=":${octet}"
+      else
+         result="${octet}"
+      fi
+   done
+
+   printf '%s' "${result}"
+}
+
+# Build the backtitle string with network information
+build_backtitle() {
+   if [[ -z "${ACTIVE_IFACE}" ]]; then
+      printf 'No network'
+   else
+      printf 'Interface: %s | IP: %s | MAC: %s' \
+         "${ACTIVE_IFACE}" "${ACTIVE_IP}" "${ACTIVE_MAC}"
+   fi
+}
+
+# ── Network Detection ─────────────────────────────────────────────────────
+
+# Detect the interface, IP, and MAC of the default route
+detect_network() {
+   local default_iface
+
+   # Find the interface for the default route.
+   # Use sed to match "dev IFACE" rather than a fixed field position,
+   # since ip-route output can vary (e.g. routes without a gateway).
+   default_iface=$(ip -4 route show default 2>/dev/null \
+      | sed -n 's/.*dev \([^ ]*\).*/\1/p' \
+      | head -n 1)
+
+   if [[ -z "${default_iface}" ]]; then
+      ACTIVE_IFACE=""
+      ACTIVE_IP=""
+      ACTIVE_MAC=""
+      debug_log "No default route found — MAC auto-select will be skipped"
+      return
+   fi
+
+   ACTIVE_IFACE="${default_iface}"
+
+   # Get the IPv4 address of the interface
+   ACTIVE_IP=$(ip -4 addr show "${default_iface}" 2>/dev/null \
+      | awk '/inet / {sub(/\/.*/, "", $2); print $2}' \
+      | head -n 1)
+
+   # Get the MAC address of the interface
+   ACTIVE_MAC=$(ip link show "${default_iface}" 2>/dev/null \
+      | awk '/ether/ {print $2}' \
+      | head -n 1)
+
+   debug_log "Detected network: iface=${ACTIVE_IFACE} ip=${ACTIVE_IP} mac=${ACTIVE_MAC}"
+
+   if [[ -z "${ACTIVE_MAC}" ]]; then
+      debug_log "Interface ${ACTIVE_IFACE} has no MAC address — MAC auto-select will be skipped"
+   fi
+}
+
+# ── URL Resolution ────────────────────────────────────────────────────────
+
+# Resolve the menu URL from: 1) command line, 2) /proc/cmdline, 3) whiptail input
+# Only called when no --file was provided.
+resolve_url() {
+   local cmdline_url
+
+   # Already set via command line
+   if [[ -n "${MENU_URL}" ]]; then
+      return
+   fi
+
+   # Try /proc/cmdline for menu-url= parameter
+   if [[ -r /proc/cmdline ]]; then
+      cmdline_url=$(awk '{
+         for (i = 1; i <= NF; i++) {
+            if ($i ~ /^menu-url=/) {
+               sub(/^menu-url=/, "", $i)
+               print $i
+               exit
+            }
+         }
+      }' /proc/cmdline)
+
+      if [[ -n "${cmdline_url}" ]]; then
+         MENU_URL="${cmdline_url}"
+         return
+      fi
+   fi
+
+   # Fall back to whiptail input box
+   if command -v whiptail >/dev/null 2>&1; then
+      local input
+      input=$(whiptail \
+         --title "Menu URL" \
+         --inputbox "Enter the menu configuration URL:" \
+         10 72 \
+         3>&1 1>&2 2>&3)
+
+      local rc=$?
+      if (( rc != 0 )); then
+         show_error "No URL provided. Exiting."
+         exit 1
+      fi
+
+      MENU_URL="${input}"
+   else
+      show_error "No URL provided and whiptail is not available."
+      exit 1
+   fi
+
+   if [[ -z "${MENU_URL}" ]]; then
+      show_error "No URL provided. Exiting."
+      exit 1
+   fi
+}
+
+# ── Download Helper ───────────────────────────────────────────────────────
+
+# Download a URL to a local file; tries curl then wget.
+# On failure, sets DOWNLOAD_ERROR with a descriptive message
+# (including HTTP status code when available).
+# Arguments: $1 = URL, $2 = destination file path
+# Returns 0 on success, 1 on failure.
+download_to_file() {
+   local url="${1}"
+   local dest="${2}"
+   local http_code curl_rc
+
+   DOWNLOAD_ERROR=""
+
+   if command -v curl >/dev/null 2>&1; then
+      # Use -w to capture HTTP status code; --fail makes curl return non-zero on HTTP errors
+      http_code=$(curl --silent --show-error --fail --location --noproxy '*' \
+              --output "${dest}" -w '%{http_code}' "${url}" 2>&1)
+      curl_rc=$?
+
+      if (( curl_rc == 0 )); then
+         return 0
+      fi
+
+      # curl failed — determine the reason
+      # Extract just the numeric HTTP code from the end of curl's combined output
+      local code_only
+      code_only=$(printf '%s' "${http_code}" | tail -c 3)
+      if [[ "${code_only}" =~ ^[0-9]+$ ]] && (( code_only >= 400 )); then
+         DOWNLOAD_ERROR="HTTP error ${code_only} downloading ${url}"
+      else
+         DOWNLOAD_ERROR="Failed to download ${url} (curl exit code ${curl_rc})"
+      fi
+
+      # Remove any partial/error content that curl may have written
+      rm -f "${dest}"
+
+      # Try wget as fallback only if curl itself was unavailable or had a non-HTTP error
+      if command -v wget >/dev/null 2>&1; then
+         local wget_output
+         wget_output=$(wget --server-response --no-proxy --output-document="${dest}" "${url}" 2>&1) || true
+         # wget puts a line like "  HTTP/1.1 404 Not Found" in --server-response output
+         local wget_http_code
+         wget_http_code=$(printf '%s' "${wget_output}" \
+            | grep -Eo 'HTTP/[0-9.]+ [0-9]+' \
+            | tail -1 \
+            | grep -Eo '[0-9]{3}' \
+            | tail -1)
+         if [[ -n "${wget_http_code}" ]] && (( wget_http_code >= 400 )); then
+            DOWNLOAD_ERROR="HTTP error ${wget_http_code} downloading ${url}"
+            rm -f "${dest}"
+            return 1
+         fi
+
+         # If wget succeeded (exit code 0), the download worked
+         if [[ -f "${dest}" ]] && [[ -s "${dest}" ]]; then
+            DOWNLOAD_ERROR=""
+            return 0
+         fi
+
+         DOWNLOAD_ERROR="Failed to download ${url} (wget fallback also failed)"
+         rm -f "${dest}"
+         return 1
+      fi
+
+      return 1
+   elif command -v wget >/dev/null 2>&1; then
+      local wget_output
+      wget_output=$(wget --server-response --no-proxy --output-document="${dest}" "${url}" 2>&1) || true
+      local wget_http_code
+      wget_http_code=$(printf '%s' "${wget_output}" \
+         | grep -Eo 'HTTP/[0-9.]+ [0-9]+' \
+         | tail -1 \
+         | grep -Eo '[0-9]{3}' \
+         | tail -1)
+
+      if [[ -n "${wget_http_code}" ]] && (( wget_http_code >= 400 )); then
+         DOWNLOAD_ERROR="HTTP error ${wget_http_code} downloading ${url}"
+         rm -f "${dest}"
+         return 1
+      fi
+
+      if [[ -f "${dest}" ]] && [[ -s "${dest}" ]]; then
+         return 0
+      fi
+
+      DOWNLOAD_ERROR="Failed to download ${url}"
+      rm -f "${dest}"
+      return 1
+   else
+      DOWNLOAD_ERROR="Neither curl nor wget is available. Cannot download."
+      show_error "${DOWNLOAD_ERROR}"
+      return 1
+   fi
+}
+
+# ── Dependency Check ──────────────────────────────────────────────────────
+
+# Verify that required tools are available; exit with error if not
+check_dependencies() {
+   if ! command -v whiptail >/dev/null 2>&1; then
+      printf '%s: whiptail is required but not installed.\n' "${SCRIPT_NAME}" >&2
+      exit 1
+   fi
+
+   if ! command -v curl >/dev/null 2>&1 \
+      && ! command -v wget >/dev/null 2>&1; then
+      printf '%s: curl or wget is required but neither is installed.\n' "${SCRIPT_NAME}" >&2
+      exit 1
+   fi
+}
+
+# ── Parse Command Line ────────────────────────────────────────────────────
+
+parse_args() {
+   while (( $# > 0 )); do
+      case "${1}" in
+         -d|--debug)
+            DEBUG=true
+            shift
+            ;;
+         -u|--url)
+            if [[ -z "${2:-}" ]]; then
+               show_error "Option ${1} requires a URL argument."
+               exit 1
+            fi
+            if [[ -n "${MENU_FILE}" ]]; then
+               show_error "Options --url and --file are mutually exclusive."
+               exit 1
+            fi
+            MENU_URL="${2}"
+            shift 2
+            ;;
+         -f|--file)
+            if [[ -z "${2:-}" ]]; then
+               show_error "Option ${1} requires a file path argument."
+               exit 1
+            fi
+            if [[ -n "${MENU_URL}" ]]; then
+               show_error "Options --url and --file are mutually exclusive."
+               exit 1
+            fi
+            MENU_FILE="${2}"
+            shift 2
+            ;;
+         -h|--help)
+            printf 'Usage: %s [-d|--debug] [-u|--url URL] [-f|--file PATH]\n' "${SCRIPT_NAME}"
+            printf '  -d, --debug      Enable debug output (printed to stderr)\n'
+            printf '  -u, --url URL    Menu configuration URL\n'
+            printf '  -f, --file PATH  Menu configuration file (local)\n'
+            printf '  -h, --help       Show this help message\n'
+            printf '\nIf no URL or file is provided, the URL is read from\n'
+            printf '/proc/cmdline (menu-url=...) or prompted via whiptail.\n'
+            printf '\nThe --url and --file options are mutually exclusive.\n'
+            printf '\nUse --debug to troubleshoot MAC auto-select and other issues.\n'
+            exit 0
+            ;;
+         *)
+            show_error "Unknown option: ${1}"
+            exit 1
+            ;;
+      esac
+   done
+}
+
+# ── Variable Expansion ───────────────────────────────────────────────────
+
+# Set built-in variables derived from a URL.
+# Computes:
+#   starturl    = scheme://host[:port]/dirpath  (dirname of the URL)
+#   startbaseurl = scheme://host[:port]
+# Arguments: $1 = URL
+set_url_variables() {
+   local url="${1}"
+   local starturl startbaseurl
+
+   # Reset variables
+   CONFIG_VARS=()
+
+   # Extract scheme://host[:port] — startbaseurl
+   # Match everything up to the first / after ://
+   # e.g. http://example.com:8080/js/menu.ini → http://example.com:8080
+   startbaseurl=$(printf '%s' "${url}" | sed -E 's|^(https?://[^/]+).*$|\1|')
+
+   # Extract dirname of URL — starturl
+   # Remove everything after the last /
+   # e.g. http://example.com:8080/js/menu.ini → http://example.com:8080/js
+   starturl=$(printf '%s' "${url}" | sed -E 's|^(.*)/[^/]*$|\1|')
+
+   CONFIG_VARS[starturl]="${starturl}"
+   CONFIG_VARS[startbaseurl]="${startbaseurl}"
+
+   debug_log "Variables set from URL: starturl=${starturl}, startbaseurl=${startbaseurl}"
+}
+
+# Expand %variable% references in a single string.
+# Each %key% pattern is replaced with CONFIG_VARS[key].
+# Undefined variables are left as-is (literal %key%).
+# Arguments: $1 = string to expand
+# Prints expanded string to stdout.
+expand_string() {
+   local str="${1}"
+   local var_name var_value
+
+   for var_name in "${!CONFIG_VARS[@]}"; do
+      var_value="${CONFIG_VARS[${var_name}]}"
+      # Replace all occurrences of %var_name% with var_value
+      str="${str//%${var_name}%/${var_value}}"
+   done
+
+   printf '%s' "${str}"
+}
+
+# Expand %variable% references in all parsed config values.
+# Must be called after parse_ini() and before validate_config().
+expand_variables() {
+   local section key value expanded
+
+   # Log current variable definitions
+   if ${DEBUG}; then
+      local vk
+      for vk in "${!CONFIG_VARS[@]}"; do
+         debug_log "CONFIG_VARS[${vk}]=${CONFIG_VARS[${vk}]}"
+      done
+   fi
+
+   # Expand MENU_TITLE
+   if [[ -n "${MENU_TITLE}" ]]; then
+      expanded=$(expand_string "${MENU_TITLE}")
+      if [[ "${expanded}" != "${MENU_TITLE}" ]]; then
+         debug_log "Expanded MENU_TITLE: '${MENU_TITLE}' → '${expanded}'"
+      fi
+      MENU_TITLE="${expanded}"
+   fi
+
+   # Expand all section values
+   for section in "${SECTION_ORDER[@]}"; do
+      for key in TITLE TYPE URL ARGS MAC ACTION; do
+         case "${key}" in
+            TITLE)  value="${SECTION_TITLE[${section}]:-}" ;;
+            TYPE)   value="${SECTION_TYPE[${section}]:-}" ;;
+            URL)    value="${SECTION_URL[${section}]:-}" ;;
+            ARGS)   value="${SECTION_ARGS[${section}]:-}" ;;
+            MAC)    value="${SECTION_MAC[${section}]:-}" ;;
+            ACTION) value="${SECTION_ACTION[${section}]:-}" ;;
+         esac
+
+         [[ -z "${value}" ]] && continue
+
+         expanded=$(expand_string "${value}")
+         if [[ "${expanded}" != "${value}" ]]; then
+            debug_log "Expanded [${section}].${key}: '${value}' → '${expanded}'"
+         fi
+
+         case "${key}" in
+            TITLE)  SECTION_TITLE[${section}]="${expanded}" ;;
+            TYPE)   SECTION_TYPE[${section}]="${expanded}" ;;
+            URL)    SECTION_URL[${section}]="${expanded}" ;;
+            ARGS)   SECTION_ARGS[${section}]="${expanded}" ;;
+            MAC)    SECTION_MAC[${section}]="${expanded}" ;;
+            ACTION) SECTION_ACTION[${section}]="${expanded}" ;;
+         esac
+      done
+   done
+}
+
+# ── INI Parser ────────────────────────────────────────────────────────────
+
+# Parse an INI-style configuration file into the global data structures.
+# Sets MENU_TITLE, SECTION_ORDER, and the SECTION_* associative arrays.
+# Arguments: $1 = path to the config file
+# Returns 0 on success, 1 on validation error.
+parse_ini() {
+   local config_file="${1}"
+   local current_section=""
+   local line_num=0
+   local in_menu_section=false
+
+
+   # Reset data structures
+   MENU_TITLE=""
+   SECTION_ORDER=()
+   SECTION_TITLE=()
+   SECTION_TYPE=()
+   SECTION_URL=()
+   SECTION_ARGS=()
+   SECTION_MAC=()
+   SECTION_ACTION=()
+
+   while IFS= read -r line || [[ -n "${line}" ]]; do
+      line_num=$((line_num + 1))
+
+      # Strip leading and trailing whitespace
+      line="${line##"${line%%[![:space:]]*}"}"
+      line="${line%%"${line##*[![:space:]]}"}"
+
+      # Skip blank lines and comments
+      [[ -z "${line}" ]] && continue
+      [[ "${line}" == '#'* ]] && continue
+      [[ "${line}" == ';'* ]] && continue
+
+      # Section header
+      if [[ "${line}" == '['*']' ]]; then
+         current_section="${line#'['}"
+         current_section="${current_section%']'}"
+         # Trim whitespace from section name
+         current_section="${current_section##"${current_section%%[![:space:]]*}"}"
+         current_section="${current_section%%"${current_section##*[![:space:]]}"}"
+
+         if [[ "${current_section}" == "menu" ]]; then
+            in_menu_section=true
+         else
+            in_menu_section=false
+            SECTION_ORDER+=("${current_section}")
+         fi
+         continue
+      fi
+
+      # Key = value pair
+      if [[ "${line}" == *=* ]]; then
+         local key value
+         key="${line%%=*}"
+         value="${line#*=}"
+         # Trim whitespace
+         key="${key##"${key%%[![:space:]]*}"}"
+         key="${key%%"${key##*[![:space:]]}"}"
+         value="${value##"${value%%[![:space:]]*}"}"
+         value="${value%%"${value##*[![:space:]]}"}"
+
+         if [[ -z "${current_section}" ]]; then
+            continue
+         fi
+
+         if ${in_menu_section}; then
+            if [[ "${key}" == "title" ]]; then
+               MENU_TITLE="${value}"
+            fi
+            # Only 'title' is expected in [menu]; ignore others
+            continue
+         fi
+
+         case "${key}" in
+            title)
+               SECTION_TITLE["${current_section}"]="${value}"
+               ;;
+            type)
+               SECTION_TYPE["${current_section}"]="${value}"
+               ;;
+            url)
+               SECTION_URL["${current_section}"]="${value}"
+               ;;
+            arguments)
+               SECTION_ARGS["${current_section}"]="${value}"
+               ;;
+            mac)
+               SECTION_MAC["${current_section}"]="${value}"
+               ;;
+            action)
+               SECTION_ACTION["${current_section}"]="${value}"
+               ;;
+         esac
+      fi
+   done < "${config_file}"
+
+   return 0
+}
+
+# ── Validation ────────────────────────────────────────────────────────────
+
+# Validate the parsed INI data structures.
+# Checks for required fields and reports errors via whiptail.
+# Returns 0 on success, 1 on validation failure.
+validate_config() {
+   local -a errors=()
+   local section
+   local stype
+   # Check that [menu] section exists with a title
+   if [[ -z "${MENU_TITLE}" ]]; then
+      errors+=("Missing or empty [menu] section with a title.")
+   fi
+
+   # Validate each item section
+   for section in "${SECTION_ORDER[@]}"; do
+      # title is mandatory
+      if [[ -z "${SECTION_TITLE[${section}]:-}" ]]; then
+         errors+=("Section [${section}]: missing 'title'.")
+      fi
+
+      # type is mandatory
+      stype="${SECTION_TYPE[${section}]:-}"
+      if [[ -z "${stype}" ]]; then
+         errors+=("Section [${section}]: missing 'type'.")
+         continue
+      fi
+
+      case "${stype}" in
+         script)
+            if [[ -z "${SECTION_URL[${section}]:-}" ]]; then
+               errors+=("Section [${section}]: 'script' type requires 'url'.")
+            fi
+            ;;
+         submenu)
+            if [[ -z "${SECTION_URL[${section}]:-}" ]]; then
+               errors+=("Section [${section}]: 'submenu' type requires 'url'.")
+            fi
+            ;;
+         internal)
+            local action="${SECTION_ACTION[${section}]:-}"
+            if [[ -z "${action}" ]]; then
+               errors+=("Section [${section}]: 'internal' type requires 'action'.")
+            elif [[ "${action}" != "back" && "${action}" != "reload" ]]; then
+               errors+=("Section [${section}]: unknown action '${action}'.")
+            fi
+            ;;
+         *)
+            errors+=("Section [${section}]: unknown type '${stype}'.")
+            ;;
+      esac
+   done
+
+   # Check for empty menu (no items)
+   if (( ${#SECTION_ORDER[@]} == 0 )); then
+      errors+=("No menu items found in configuration.")
+   fi
+
+   if (( ${#errors[@]} > 0 )); then
+      local error_msg="Configuration errors:"
+      local err
+      for err in "${errors[@]}"; do
+         error_msg+=$'\n  - '"${err}"
+      done
+      show_error "${error_msg}"
+      return 1
+   fi
+
+   return 0
+}
+
+# ── Menu Loading ──────────────────────────────────────────────────────────
+
+# Load, parse, and validate a menu configuration from a local file.
+# On failure, data structures may be partially reset;
+# callers should save/restore if needed.
+# Arguments: $1 = path to local config file
+# Returns 0 on success, 1 on failure.
+load_menu_from_file() {
+   local src_file="${1}"
+   local config_file="${TMPDIR}/menu.ini"
+
+   if [[ ! -f "${src_file}" ]]; then
+      show_error "Configuration file not found: ${src_file}"
+      return 1
+   fi
+
+   if [[ ! -r "${src_file}" ]]; then
+      show_error "Configuration file not readable: ${src_file}"
+      return 1
+   fi
+
+   if ! cp "${src_file}" "${config_file}"; then
+      show_error "Failed to copy configuration file: ${src_file}"
+      return 1
+   fi
+
+   # File-based configs have no URL — clear built-in variables
+   CONFIG_VARS=()
+   debug_log "File-based config: no URL variables defined"
+
+   if ! parse_ini "${config_file}"; then
+      return 1
+   fi
+
+   expand_variables
+
+   if ! validate_config; then
+      return 1
+   fi
+
+   return 0
+}
+
+# Download, parse, and validate a menu configuration from a URL.
+# On failure, data structures may be partially reset;
+# callers should save/restore if needed.
+# Arguments: $1 = URL to download
+# Returns 0 on success, 1 on failure.
+load_menu() {
+   local url="${1}"
+   local config_file="${TMPDIR}/menu.ini"
+
+   if ! download_to_file "${url}" "${config_file}"; then
+      show_error "${DOWNLOAD_ERROR:-Failed to download menu configuration from ${url}}"
+      return 1
+   fi
+
+   # Set built-in variables from the URL before parsing
+   set_url_variables "${url}"
+
+   if ! parse_ini "${config_file}"; then
+      return 1
+   fi
+
+   expand_variables
+
+   if ! validate_config; then
+      return 1
+   fi
+
+   return 0
+}
+
+# ── Menu Display ──────────────────────────────────────────────────────────
+
+# Display the interactive whiptail menu and return the user's selection.
+# Prints the selected section name to stdout.
+# Returns 0 on selection, 1 on Cancel/ESC.
+display_menu() {
+   local menu_text
+   menu_text=$(build_backtitle)
+
+   # Get terminal dimensions
+   local term_lines=24 term_cols=80
+   if [[ -t 0 ]]; then
+      local ts
+      ts=$(stty size 2>/dev/null) && read -r term_lines term_cols <<< "$ts"
+   fi
+
+   # Calculate menu dimensions (nearly full-screen)
+   local height=$((term_lines - 1))
+   local width=$((term_cols - 1))
+   local list_height=$((height - 8))
+
+   # Enforce minimum sizes
+   ((height < 15)) && height=15
+   ((width < 40)) && width=40
+   ((list_height < 3)) && list_height=3
+
+   # Build whiptail menu items: tag and description pairs
+   local -a menu_items=()
+   local section stype description
+   for section in "${SECTION_ORDER[@]}"; do
+      stype="${SECTION_TYPE[${section}]}"
+      description=""
+      case "${stype}" in
+         submenu)  description="(submenu)" ;;
+         internal)
+            local action="${SECTION_ACTION[${section}]:-}"
+            case "${action}" in
+               back)   description="(go back)" ;;
+               reload) description="(reload)" ;;
+            esac
+            ;;
+      esac
+      menu_items+=("${section}" "${SECTION_TITLE[${section}]} ${description}")
+   done
+
+   local selection
+   selection=$(whiptail \
+      --title "${MENU_TITLE}" \
+      --menu "${menu_text}" \
+      "${height}" "${width}" "${list_height}" \
+      "${menu_items[@]}" \
+      3>&1 1>&2 2>&3)
+
+   local rc=$?
+   if ((rc != 0)); then
+      return 1
+   fi
+
+   printf '%s' "${selection}"
+   return 0
+}
+
+# ── Action Handlers ───────────────────────────────────────────────────────
+
+# Download and execute a script, then return to the menu.
+# Arguments: $1 = section name
+handle_script() {
+   local section="${1}"
+   local url="${SECTION_URL[${section}]}"
+   local script_file="${TMPDIR}/script_${section}"
+
+   if ! download_to_file "${url}" "${script_file}"; then
+      show_error "Failed to download script: ${url}"$'\n'"${DOWNLOAD_ERROR}"
+      return 1
+   fi
+
+   chmod +x "${script_file}"
+
+   # Execute with optional arguments
+   local rc
+   if [[ -n "${SECTION_ARGS[${section}]:-}" ]]; then
+      local -a args_array
+      # shellcheck disable=SC2206
+      read -ra args_array <<< "${SECTION_ARGS[${section}]}"
+      "${script_file}" "${args_array[@]}"
+      rc=$?
+   else
+      "${script_file}"
+      rc=$?
+   fi
+   if ((rc != 0)); then
+      whiptail \
+         --title "Script Error" \
+         --msgbox "Script exited with code ${rc}." \
+         8 50
+   fi
+
+   # Clear the screen before redrawing the menu
+   if command -v tput >/dev/null 2>&1; then
+      tput clear 2>/dev/null
+   fi
+
+   return 0
+}
+
+# Navigate into a submenu by pushing current source onto the stack.
+# Arguments: $1 = section name
+handle_submenu() {
+   local section="${1}"
+   local url="${SECTION_URL[${section}]}"
+
+   # Save current config file in case we need to restore
+   local config_file="${TMPDIR}/menu.ini"
+   local backup="${TMPDIR}/menu.ini.bak"
+   cp "${config_file}" "${backup}"
+
+   # Push current source onto stack (tagged as file or url)
+   if [[ -n "${MENU_FILE}" ]]; then
+      SOURCE_STACK+=("file:${MENU_FILE}")
+   else
+      SOURCE_STACK+=("url:${MENU_URL}")
+   fi
+
+   if load_menu "${url}"; then
+      MENU_URL="${url}"
+      MENU_FILE=""
+      rm -f "${backup}"
+      return 0
+   fi
+
+   # Restore previous menu on failure
+   unset 'SOURCE_STACK[-1]'
+   cp "${backup}" "${config_file}"
+   parse_ini "${config_file}"
+   rm -f "${backup}"
+   show_error "Failed to load submenu: ${url}"$'\n'"${DOWNLOAD_ERROR}"
+   return 1
+}
+
+# Go back to the previous menu by popping the source stack.
+# Returns 1 if at top level (signal to exit), 0 otherwise.
+handle_back() {
+   if (( ${#SOURCE_STACK[@]} == 0 )); then
+      # Top level: signal exit
+      return 1
+   fi
+
+   local previous_source="${SOURCE_STACK[-1]}"
+   unset 'SOURCE_STACK[-1]'
+
+   local source_type="${previous_source%%:*}"
+   local source_value="${previous_source#*:}"
+
+   # Save current config in case restore is needed
+   local config_file="${TMPDIR}/menu.ini"
+   local backup="${TMPDIR}/menu.ini.bak"
+   cp "${config_file}" "${backup}"
+
+   local load_rc=1
+   if [[ "${source_type}" == "file" ]]; then
+      if load_menu_from_file "${source_value}"; then
+         MENU_FILE="${source_value}"
+         MENU_URL=""
+         load_rc=0
+      fi
+   else
+      if load_menu "${source_value}"; then
+         MENU_URL="${source_value}"
+         MENU_FILE=""
+         load_rc=0
+      fi
+   fi
+
+   if (( load_rc == 0 )); then
+      rm -f "${backup}"
+      return 0
+   fi
+
+   # Restore current menu on failure
+   SOURCE_STACK+=("${previous_source}")
+   cp "${backup}" "${config_file}"
+   parse_ini "${config_file}"
+   rm -f "${backup}"
+   show_error "Failed to load previous menu."$'\n'"${DOWNLOAD_ERROR}"
+   return 0
+}
+
+# Reload the current menu configuration.
+# If started from a local file, re-reads that file;
+# otherwise re-downloads from the current URL.
+handle_reload() {
+   # Save current config file in case we need to restore
+   local config_file="${TMPDIR}/menu.ini"
+   local backup="${TMPDIR}/menu.ini.bak"
+   cp "${config_file}" "${backup}"
+
+   if [[ -n "${MENU_FILE}" ]]; then
+      if load_menu_from_file "${MENU_FILE}"; then
+         rm -f "${backup}"
+         return 0
+      fi
+   else
+      if load_menu "${MENU_URL}"; then
+         rm -f "${backup}"
+         return 0
+      fi
+   fi
+
+   # Restore previous config on failure
+   cp "${backup}" "${config_file}"
+   parse_ini "${config_file}"
+   rm -f "${backup}"
+   show_error "Failed to reload menu configuration."$'\n'"${DOWNLOAD_ERROR}"
+   return 0
+}
+
+# Check for MAC-address auto-selection.
+# After loading a menu, iterate items in order. For each script-type
+# item that has a 'mac' field, compare against the active interface MAC.
+# The first match triggers automatic execution of that script without
+# displaying the menu.
+# Returns 0 if a match was auto-executed, 1 if no match found.
+check_mac_autoselect() {
+   # No MAC available (no default route) — skip auto-select
+   if [[ -z "${ACTIVE_MAC}" ]]; then
+      show_info "MAC Auto-Select Skipped" \
+         "No MAC address detected for the active interface.\\n\\n"\
+         "This usually means there is no default IPv4 route.\\n"\
+         "MAC auto-select requires a default route to determine\\n"\
+         "the system's MAC address."
+      debug_log "MAC auto-select skipped: ACTIVE_MAC is empty (no default route or no MAC on interface)"
+      return 1
+   fi
+
+   local normalized_system_mac
+   normalized_system_mac=$(normalize_mac "${ACTIVE_MAC}")
+   debug_log "MAC auto-select: system MAC=${ACTIVE_MAC} normalized=${normalized_system_mac}"
+
+   local section mac_field
+   for section in "${SECTION_ORDER[@]}"; do
+      [[ "${SECTION_TYPE[${section}]}" != "script" ]] && continue
+
+      mac_field="${SECTION_MAC[${section}]:-}"
+      [[ -z "${mac_field}" ]] && continue
+
+      debug_log "MAC auto-select: checking section '${section}' mac_field='${mac_field}'"
+
+      # mac field is a comma-separated list of MAC addresses
+      local IFS=','
+      local -a mac_list
+      read -ra mac_list <<< "${mac_field}"
+      unset IFS
+
+      local mac_candidate mac_normalized
+      for mac_candidate in "${mac_list[@]}"; do
+         # Trim whitespace around each MAC address
+         mac_candidate="${mac_candidate##"${mac_candidate%%[![:space:]]*}"}"
+         mac_candidate="${mac_candidate%%"${mac_candidate##*[![:space:]]}"}"
+         [[ -z "${mac_candidate}" ]] && continue
+
+         mac_normalized=$(normalize_mac "${mac_candidate}")
+         debug_log "MAC auto-select: comparing config='${mac_candidate}' (normalized='${mac_normalized}') vs system='${normalized_system_mac}'"
+
+         if [[ "${mac_normalized}" == "${normalized_system_mac}" ]]; then
+            # Auto-execute: first MAC match wins
+            debug_log "MAC auto-select: MATCH FOUND for section '${section}' — executing script"
+            handle_script "${section}"
+            return 0
+         fi
+      done
+   done
+
+   debug_log "MAC auto-select: no match found for system MAC ${ACTIVE_MAC}"
+   return 1
+}
+
+# Handle a menu selection by dispatching to the appropriate handler.
+# Returns: 0 = continue menu loop, 1 = exit menu
+handle_selection() {
+   local section="${1}"
+   local stype="${SECTION_TYPE[${section}]}"
+
+   case "${stype}" in
+      script)
+         handle_script "${section}"
+         return 0
+         ;;
+      submenu)
+         handle_submenu "${section}"
+         return 0
+         ;;
+      internal)
+         local action="${SECTION_ACTION[${section}]}"
+         case "${action}" in
+            back)
+               handle_back
+               return $?  # 1 = exit, 0 = continue
+               ;;
+            reload)
+               handle_reload
+               return 0
+               ;;
+         esac
+         ;;
+   esac
+
+   return 0
+}
+
+# ── Main ──────────────────────────────────────────────────────────────────
+
+main() {
+   trap cleanup EXIT
+
+   check_dependencies
+   parse_args "$@"
+   detect_network
+
+   # Create temporary directory for downloads
+   TMPDIR=$(mktemp --tmpdir="${TMPDIR:-/tmp}" -d "${SCRIPT_NAME}.XXXXXXXXXX")
+
+   if [[ -n "${MENU_FILE}" ]]; then
+      # Load initial menu from a local file
+      if ! load_menu_from_file "${MENU_FILE}"; then
+         exit 1
+      fi
+   else
+      resolve_url
+
+      # Initial menu load from URL
+      if ! load_menu "${MENU_URL}"; then
+         exit 1
+      fi
+   fi
+
+   # MAC auto-select: if a script item matches this system's MAC,
+   # execute it immediately without showing the menu.
+   if check_mac_autoselect; then
+      # Auto-select fired; after the script exits, show the menu
+      # normally for any further manual interaction.
+      # (If the user cancels the menu, we exit cleanly.)
+      :  # fall through to menu loop
+   fi
+
+   # Main menu loop
+   local selection
+   while true; do
+      selection=$(display_menu)
+      local rc=$?
+
+      # Cancel/ESC pressed
+      if ((rc != 0)); then
+         break
+      fi
+
+      # Handle the selection; exit if handler returns 1
+      if ! handle_selection "${selection}"; then
+         break
+      fi
+   done
+}
+
+main "$@"
